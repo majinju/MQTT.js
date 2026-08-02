@@ -2318,10 +2318,29 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 		this._setupKeepaliveManager()
 
 		this.connected = true
-		// 修复：connected 后立即触发 connect 事件，不等 outgoingStore 处理完毕
-		// 原代码在 outStore.on('end') 中才触发，若 store 处理卡住，connect 事件永不触发
-		// 导致 Node-RED 等客户端状态不更新（一直显示"连接中"）
-		this.emit('connect', packet)
+		// 超时保护：outgoingStore 10秒内没处理完，仍然触发 connect
+		// 修复"显示已连接但消息发送不成功"问题：确保 outgoingStore 处理完成后才触发 connect，
+		// 避免 Node-RED 在 _storeProcessing=true 时收到 connect 后发送消息被阻塞；
+		// 同时增加超时保护，防止 outgoingStore 卡死导致 connect 永不触发
+		let connectEmitted = false
+		let storeCleanup: (() => void) | null = null
+		const emitConnect = () => {
+			if (connectEmitted) return
+			connectEmitted = true
+			clearTimeout(storeConnectTimeout)
+			this.emit('connect', packet)
+		}
+		const storeConnectTimeout = setTimeout(() => {
+			if (!connectEmitted) {
+				this.log(
+					'_onConnect :: outgoingStore processing timeout (10s), forcing completion',
+				)
+				if (storeCleanup) {
+					storeCleanup()
+				}
+				emitConnect()
+			}
+		}, 10000)
 
 		/** check if there are packets in outgoing store and stream them */
 		const startStreamProcess = () => {
@@ -2334,6 +2353,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				this._flushStoreProcessingQueue()
 				clearStoreProcessing()
 			}
+			storeCleanup = remove
 
 			/** stop store processing and clear packets id processed */
 			const clearStoreProcessing = () => {
@@ -2346,6 +2366,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				clearStoreProcessing()
 				this._flushStoreProcessingQueue()
 				this.removeListener('close', remove)
+				emitConnect()
 				this.emit('error', err)
 			})
 
@@ -2417,7 +2438,7 @@ export default class MqttClient extends TypedEventEmitter<MqttClientEventCallbac
 				if (allProcessed) {
 					clearStoreProcessing()
 					this._invokeAllStoreProcessingQueue()
-					// connect 事件已在 connected=true 后立即触发，此处不再重复触发
+					emitConnect()
 				} else {
 					startStreamProcess()
 				}
